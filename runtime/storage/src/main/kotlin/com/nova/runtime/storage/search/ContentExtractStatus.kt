@@ -22,6 +22,20 @@ object ContentExtractStatus {
             contentText.isNullOrBlank() ||
             (contentText.contains('<') && contentText.contains("</"))
 
+    /**
+     * True while a retry would only repeat a full OCR pass that already found no text.
+     * FAILED is never held back: opening the file can start working as soon as the user
+     * grants access.
+     */
+    fun isEmptyRetryCoolingDown(
+        status: String,
+        extractedAt: Long?,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean =
+        status == EMPTY && extractedAt != null && now - extractedAt in 0 until EMPTY_RETRY_COOLDOWN_MS
+
+    const val EMPTY_RETRY_COOLDOWN_MS = 6L * 60 * 60 * 1000
+
     /** Compact debug label: "123 chars extracted" / "0 chars extracted" / "extract failed". */
     fun debugLabel(status: String?, contentCharCount: Int): String? =
         when (status) {

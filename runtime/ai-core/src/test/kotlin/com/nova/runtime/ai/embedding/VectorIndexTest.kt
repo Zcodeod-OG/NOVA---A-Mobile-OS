@@ -98,4 +98,20 @@ class InMemoryVectorIndexTest {
 
         assertEquals(0, index.size())
     }
+
+    @Test
+    fun search_topKMatchesFullSortByCosineSimilarity() {
+        val random = kotlin.random.Random(7)
+        val index = InMemoryVectorIndex()
+        val vectors = List(500) { UUID.randomUUID() to FloatArray(16) { random.nextFloat() - 0.5f } }
+        vectors.forEach { (id, vector) -> index.insert(id, vector) }
+        val query = FloatArray(16) { random.nextFloat() - 0.5f }
+
+        val expected = vectors
+            .sortedByDescending { (_, vector) -> VectorMath.cosineSimilarity(query, vector) }
+            .take(10)
+            .map { it.first }
+
+        assertEquals(expected, index.search(VectorSearchQuery(query, k = 10)).map { it.embeddingId })
+    }
 }

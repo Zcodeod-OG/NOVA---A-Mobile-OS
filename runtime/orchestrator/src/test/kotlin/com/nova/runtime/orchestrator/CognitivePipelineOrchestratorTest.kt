@@ -23,7 +23,6 @@ import com.nova.runtime.execution.scheduler.DefaultDependencyResolver
 import com.nova.runtime.execution.worker.ActionExecutor
 import com.nova.runtime.execution.worker.NodeExecutionOutcome
 import com.nova.runtime.execution.worker.StubCapabilityActionExecutor
-import com.nova.runtime.inference.AdaptiveInferenceEngineStub
 import com.nova.runtime.kernel.trace.DefaultTraceIdGenerator
 import com.nova.runtime.kernel.trace.TraceContextHolder
 import com.nova.runtime.memory.MemoryPlatform
@@ -160,7 +159,6 @@ class CognitivePipelineOrchestratorTest {
                 nirGenerator = DefaultNirGenerator(),
                 nirValidator = DefaultNirValidator(),
                 eventPublisher = UnderstandingEventPublisher(eventBus),
-                inferenceEngine = AdaptiveInferenceEngineStub(),
                 traceContextHolder = traceContextHolder,
                 logger = logger,
             ),

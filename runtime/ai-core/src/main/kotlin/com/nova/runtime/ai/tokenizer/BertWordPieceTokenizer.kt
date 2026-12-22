@@ -20,12 +20,7 @@ class BertWordPieceTokenizer private constructor(
     private val maxLength: Int,
 ) {
     fun encode(text: String, maxLength: Int = this.maxLength): BertTokenizerOutput {
-        val wordPieces = tokenizeToWordPieces(text)
-        val cappedPieces = if (wordPieces.size > maxLength - 2) {
-            wordPieces.take(maxLength - 2)
-        } else {
-            wordPieces
-        }
+        val cappedPieces = wordPieces(text).take(maxLength - 2).toList()
 
         val inputIds = LongArray(cappedPieces.size + 2)
         inputIds[0] = clsTokenId
@@ -44,12 +39,13 @@ class BertWordPieceTokenizer private constructor(
         )
     }
 
-    fun tokenizeToWordPieces(text: String): List<String> {
-        val basicTokens = basicTokenize(text)
-        return basicTokens.flatMap { wordPieceTokenize(it) }
-    }
+    fun tokenizeToWordPieces(text: String): List<String> = wordPieces(text).toList()
 
-    private fun basicTokenize(text: String): List<String> {
+    /** Lazy, so [encode] stops splitting words once the model's input length is filled. */
+    private fun wordPieces(text: String): Sequence<String> =
+        basicTokenize(text).flatMap { wordPieceTokenize(it) }
+
+    private fun basicTokenize(text: String): Sequence<String> {
         var cleaned = cleanText(text)
         if (tokenizeChineseChars) {
             cleaned = tokenizeChineseChars(cleaned)
@@ -85,10 +81,8 @@ class BertWordPieceTokenizer private constructor(
         return output.toString()
     }
 
-    private fun whitespaceTokenize(text: String): List<String> {
-        if (text.isBlank()) return emptyList()
-        return text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-    }
+    private fun whitespaceTokenize(text: String): Sequence<String> =
+        text.splitToSequence(' ').filter { it.isNotEmpty() }
 
     private fun splitOnPunctuation(text: String): List<String> {
         if (text.isEmpty()) return emptyList()

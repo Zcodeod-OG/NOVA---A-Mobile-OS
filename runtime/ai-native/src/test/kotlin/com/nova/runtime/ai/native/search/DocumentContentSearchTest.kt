@@ -1,5 +1,7 @@
 package com.nova.runtime.ai.native.search
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import com.nova.runtime.ai.model.DocumentExtractionResult
 import com.nova.runtime.ai.model.DocumentTextExtractor
 import com.nova.runtime.ai.model.EmbeddingGenerator
@@ -9,6 +11,7 @@ import com.nova.runtime.ai.model.HashImageEmbeddingGenerator
 import com.nova.runtime.ai.model.OcrEngine
 import com.nova.runtime.ai.model.OcrResult
 import com.nova.runtime.ai.native.indexing.EmbeddingIndexer
+import com.nova.runtime.ai.native.ingestion.IndexingCheckpointStore
 import com.nova.runtime.ai.native.ingestion.MediaStoreIngestionService
 import com.nova.runtime.ai.native.ingestion.PhotoImageLoader
 import com.nova.runtime.ai.native.storage.CosineVectorIndex
@@ -21,13 +24,23 @@ import com.nova.runtime.storage.repository.DocumentRepository
 import com.nova.runtime.storage.repository.EmbeddingRepository
 import com.nova.runtime.storage.repository.PhotoRepository
 import com.nova.runtime.storage.search.ContentExtractStatus
+import com.nova.runtime.storage.search.DownloadQueryResult
+import com.nova.runtime.storage.search.DownloadsQueryPort
+import com.nova.runtime.storage.search.NoOpDownloadsQueryPort
 import com.nova.runtime.storage.search.SearchRequest
 import com.nova.runtime.utils.logging.NoOpRuntimeLogger
 import java.time.LocalDate
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -800,6 +813,160 @@ class DocumentContentSearchTest {
             assertEquals(contentWinner.id, page.items.first().objectId)
             assertEquals("scan-042.pdf", page.items.first().title)
         }
+
+    @Test
+    fun search_doesNotRepeatOcrOnFilesThatHaveNoText() =
+        runTest {
+            val extractor = SequenceDocumentTextExtractor(mutableListOf())
+            val ocrPipeline = pipelineWith(extractor)
+            repeat(6) { index ->
+                val scan = menuDocument().copy(path = "content://docs/scan-$index", name = "scan-$index.pdf")
+                documentRepository.records[scan.id] = scan
+                ocrPipeline.indexDocument(scan)
+            }
+            assertEquals(6, extractor.callCount)
+
+            val searchService = serviceWith(ocrPipeline)
+            repeat(3) {
+                searchService.search(
+                    request = SearchRequest(query = "scan report", limit = 2),
+                    traceId = UUID.randomUUID(),
+                )
+            }
+
+            assertEquals(6, extractor.callCount)
+        }
+
+    @Test
+    fun search_retriesUnreadableFilesOncePerQuery_andStopsWhenPageIsFull() =
+        runTest {
+            val extractor = object : DocumentTextExtractor {
+                val calls = mutableListOf<String>()
+                override suspend fun extract(
+                    uri: String,
+                    mimeType: String,
+                    extension: String,
+                    maxPages: Int,
+                    maxChars: Int,
+                ): DocumentExtractionResult {
+                    calls += uri
+                    return DocumentExtractionResult.Unreadable("open_failed")
+                }
+            }
+            val failingPipeline = pipelineWith(extractor)
+            repeat(6) { index ->
+                val file = menuDocument().copy(path = "content://docs/file-$index", name = "file-$index.pdf")
+                documentRepository.records[file.id] = file
+                failingPipeline.indexDocument(file)
+            }
+            extractor.calls.clear()
+
+            val page = serviceWith(failingPipeline).search(
+                request = SearchRequest(query = "budget report", limit = 5),
+                traceId = UUID.randomUUID(),
+            )
+
+            assertEquals(5, page.count)
+            assertEquals(extractor.calls.distinct(), extractor.calls)
+            assertTrue(extractor.calls.size <= 5 + 2)
+        }
+
+    @Test
+    fun staleIndex_answersBeforeCatchUpFinishes_butRecencyQueriesWait() =
+        runTest {
+            val document = menuDocument().copy(name = "budget.pdf")
+            documentRepository.records[document.id] = document
+            pipeline.indexDocument(document)
+
+            val gate = CompletableDeferred<Unit>()
+            var syncs = 0
+            val slowDownloads = object : DownloadsQueryPort {
+                override suspend fun queryDownloads(limit: Int, offset: Int): DownloadQueryResult {
+                    syncs++
+                    gate.await()
+                    return NoOpDownloadsQueryPort().queryDownloads(limit, offset)
+                }
+            }
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            context.getSharedPreferences("nova_indexing_checkpoints", Context.MODE_PRIVATE)
+                .edit().putLong("last_priority_sync_at", 1L).commit()
+            val staleService = serviceWith(
+                pipeline,
+                downloads = slowDownloads,
+                checkpointStore = IndexingCheckpointStore(context),
+                catchUpScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            )
+
+            val page = staleService.search(
+                request = SearchRequest(query = "budget", limit = 5),
+                traceId = UUID.randomUUID(),
+            )
+            assertEquals(document.id, page.items.first().objectId)
+            assertFalse(gate.isCompleted)
+
+            val latest = async(Dispatchers.Default) {
+                staleService.search(
+                    request = SearchRequest(query = "latest budget", limit = 5),
+                    traceId = UUID.randomUUID(),
+                )
+            }
+            withContext(Dispatchers.Default) { delay(200) }
+            assertFalse(latest.isCompleted)
+            gate.complete(Unit)
+            latest.await()
+            assertEquals(1, syncs)
+        }
+
+    private fun pipelineWith(extractor: DocumentTextExtractor) =
+        SearchIndexPipeline(
+            embeddingIndexer = newIndexer(),
+            photoDao = FakePhotoDao(photoRepository),
+            documentDao = FakeDocumentDao(documentRepository),
+            photoRepository = photoRepository,
+            documentRepository = documentRepository,
+            photoImageLoader = PhotoImageLoader { null },
+            documentTextExtractor = extractor,
+        )
+
+    private fun newIndexer() =
+        EmbeddingIndexer(
+            embeddingGenerator = embeddingGenerator,
+            imageEmbeddingGenerator = HashImageEmbeddingGenerator(dimension = 32),
+            embeddingRepository = FakeEmbeddingRepository(),
+            vectorIndex = vectorIndex,
+            ocrEngine = StubOcrEngine(),
+        )
+
+    private fun serviceWith(
+        indexPipeline: SearchIndexPipeline,
+        downloads: DownloadsQueryPort = NoOpDownloadsQueryPort(),
+        checkpointStore: IndexingCheckpointStore? = null,
+        catchUpScope: CoroutineScope? = null,
+    ) = SemanticSearchService(
+        embeddingGenerator = embeddingGenerator,
+        imageEmbeddingGenerator = HashImageEmbeddingGenerator(dimension = 32),
+        vectorIndex = vectorIndex,
+        photoRepository = photoRepository,
+        documentRepository = documentRepository,
+        documentDao = FakeDocumentDao(documentRepository),
+        searchIndexPipeline = indexPipeline,
+        mediaStoreIngestionService = MediaStoreIngestionService(
+            mediaStoreQuery = com.nova.runtime.storage.search.NoOpMediaStoreQueryPort(),
+            downloadsQuery = downloads,
+            documentsQuery = com.nova.runtime.storage.search.NoOpDocumentsQueryPort(),
+            photoDao = FakePhotoDao(photoRepository),
+            documentDao = FakeDocumentDao(documentRepository),
+            photoRepository = photoRepository,
+            documentRepository = documentRepository,
+            embeddingIndexer = newIndexer(),
+            searchIndexPipeline = indexPipeline,
+            photoImageLoader = PhotoImageLoader { null },
+            logger = NoOpRuntimeLogger(),
+        ),
+        indexingCheckpointStore = checkpointStore,
+        logger = NoOpRuntimeLogger(),
+        catchUpScope = catchUpScope,
+    )
 
     private fun menuDocument(): DocumentEntity =
         DocumentEntity(

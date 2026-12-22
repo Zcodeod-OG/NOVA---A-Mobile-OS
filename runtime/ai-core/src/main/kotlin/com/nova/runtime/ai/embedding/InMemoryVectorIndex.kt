@@ -1,5 +1,6 @@
 package com.nova.runtime.ai.embedding
 
+import java.util.PriorityQueue
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
@@ -68,19 +69,20 @@ class InMemoryVectorIndex {
         val normalizedQuery = VectorMath.l2Normalize(request.queryVector.copyOf())
         val topK = request.k.coerceAtLeast(1)
 
-        return entries.values
-            .asSequence()
-            .filter { entry -> request.metadataFilter.all { (key, value) -> entry.metadata[key] == value } }
-            .map { entry ->
-                VectorSearchHit(
-                    embeddingId = entry.embeddingId,
-                    score = VectorMath.cosineSimilarity(normalizedQuery, entry.vector),
-                    metadata = entry.metadata,
-                )
+        // Bounded min-heap: only the best k hits are kept, so the full index is never sorted.
+        val best = PriorityQueue<VectorSearchHit>(compareBy { it.score })
+        for (entry in entries.values) {
+            if (!request.metadataFilter.all { (key, value) -> entry.metadata[key] == value }) continue
+            // Both sides are unit length, so the dot product is the cosine similarity.
+            val score = VectorMath.dotProduct(normalizedQuery, entry.vector)
+            if (best.size < topK) {
+                best.add(VectorSearchHit(entry.embeddingId, score, entry.metadata))
+            } else if (score > best.peek().score) {
+                best.poll()
+                best.add(VectorSearchHit(entry.embeddingId, score, entry.metadata))
             }
-            .sortedByDescending { it.score }
-            .take(topK)
-            .toList()
+        }
+        return best.sortedByDescending { it.score }
     }
 
     fun delete(embeddingId: UUID) {

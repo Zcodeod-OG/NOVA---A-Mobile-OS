@@ -17,6 +17,9 @@ import com.nova.runtime.ai.native.search.provider.SemanticSearchCapabilityProvid
 import com.nova.runtime.capability.provider.CapabilityProvider
 import com.nova.runtime.capability.registry.CapabilityRegistry
 import com.nova.runtime.storage.search.PhotoSearchService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.koin.android.ext.koin.androidContext
 import org.koin.dsl.module
 
@@ -85,6 +88,7 @@ val searchModule = module {
             fullDeviceIndexer = get(),
             indexingCheckpointStore = get(),
             logger = get(),
+            catchUpScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
         )
     }
 

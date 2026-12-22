@@ -39,7 +39,6 @@ val understandingModule = module {
             nirGenerator = get(),
             nirValidator = get(),
             eventPublisher = get(),
-            inferenceEngine = get(),
             traceContextHolder = get(),
             logger = get(),
         )

@@ -4,8 +4,10 @@ import android.app.Application
 import android.util.Log
 import com.nova.runtime.ai.model.EmbeddingGenerator
 import com.nova.runtime.ai.model.LocalLlmEngine
+import com.nova.runtime.ai.model.ModelAssetPaths
 import com.nova.runtime.ai.model.ModelDownloadManager
 import com.nova.runtime.ai.model.ModelDownloadPhase
+import com.nova.runtime.ai.model.ModelFilePhase
 import com.nova.runtime.ai.native.indexing.VectorIndexHydrator
 import com.nova.runtime.ai.native.llm.MediaPipeLocalLlmEngine
 import com.nova.runtime.ai.native.onnx.OnnxEmbeddingGenerator
@@ -79,20 +81,19 @@ class NovaApplication : Application() {
                 koin.get<WhatsAppMessageIngestionService>().ingest(messages)
                 MessageIndexingScheduler.enqueueFollowUp(this@NovaApplication)
             }
-            preWarmModelsWhenReady(koin)
+            preWarmEmbeddingWhenReady(koin)
+            applicationScope.launch { preWarmLlmWhenReady(koin) }
             MediaIndexingScheduler.startFullIndexing(this@NovaApplication)
             MessageIndexingScheduler.start(this@NovaApplication)
         }
     }
 
-    private suspend fun preWarmModelsWhenReady(koin: Koin) {
+    /** The embedding model ships in the APK, so this does not wait for LLM downloads. */
+    private suspend fun preWarmEmbeddingWhenReady(koin: Koin) {
         val downloadManager = koin.get<ModelDownloadManager>()
         withTimeoutOrNull(MODEL_PREWARM_WAIT_MS) {
             downloadManager.state.first { session ->
-                session.phase == ModelDownloadPhase.COMPLETE ||
-                    session.readiness.canRunHeavyInference ||
-                    session.phase == ModelDownloadPhase.FAILED ||
-                    session.phase == ModelDownloadPhase.OFFLINE
+                session.readiness.embeddingReady || session.phase in FINISHED_DOWNLOAD_PHASES
             }
         }
         runCatching {
@@ -100,17 +101,35 @@ class NovaApplication : Application() {
             if (embeddingGenerator is OnnxEmbeddingGenerator) {
                 embeddingGenerator.preWarm()
             }
+        }.onFailure { error ->
+            Log.w(TAG, "Embedding pre-warm failed: ${error.message}")
+        }
+    }
+
+    private suspend fun preWarmLlmWhenReady(koin: Koin) {
+        koin.get<ModelDownloadManager>().state.first { session ->
+            session.phase in FINISHED_DOWNLOAD_PHASES ||
+                session.files.any {
+                    it.fileName == ModelAssetPaths.GEMMA_TASK_MODEL && it.phase == ModelFilePhase.COMPLETE
+                }
+        }
+        runCatching {
             val localLlm = koin.get<LocalLlmEngine>()
             if (localLlm is MediaPipeLocalLlmEngine) {
                 localLlm.preWarm()
             }
         }.onFailure { error ->
-            Log.w(TAG, "Model pre-warm failed: ${error.message}")
+            Log.w(TAG, "LLM pre-warm failed: ${error.message}")
         }
     }
 
     private companion object {
         const val TAG = "NOVA/DI"
         const val MODEL_PREWARM_WAIT_MS = 120_000L
+        val FINISHED_DOWNLOAD_PHASES = setOf(
+            ModelDownloadPhase.COMPLETE,
+            ModelDownloadPhase.FAILED,
+            ModelDownloadPhase.OFFLINE,
+        )
     }
 }

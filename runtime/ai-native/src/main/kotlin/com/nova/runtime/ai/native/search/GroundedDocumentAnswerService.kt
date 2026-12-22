@@ -2,10 +2,11 @@ package com.nova.runtime.ai.native.search
 
 import com.nova.runtime.ai.model.LocalLlmEngine
 import com.nova.runtime.ai.model.UnavailableLocalLlmEngine
-import java.time.LocalDate
 import com.nova.runtime.storage.search.DocumentContentAnswerExtractor
 import com.nova.runtime.storage.search.DocumentContentNormalizer
 import com.nova.runtime.storage.search.DocumentDateIntelligence
+import java.time.LocalDate
+import java.util.Collections
 
 /**
  * Builds user-facing document answers from retrieved content snippets only.
@@ -14,6 +15,14 @@ import com.nova.runtime.storage.search.DocumentDateIntelligence
 class GroundedDocumentAnswerService(
     private val localLlmEngine: LocalLlmEngine = UnavailableLocalLlmEngine,
 ) {
+    /** Keyed by the full prompt, so a changed file or question never reuses an old answer. */
+    private val generatedAnswers = Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(GENERATED_CACHE_MAX + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+                size > GENERATED_CACHE_MAX
+        },
+    )
+
     suspend fun answer(
         query: String,
         contentSnippet: String?,
@@ -60,7 +69,7 @@ class GroundedDocumentAnswerService(
             snippet = snippet.take(MAX_CONTEXT_CHARS),
             sourceFileName = sourceFileName,
         )
-        val generated = localLlmEngine.generate(prompt)?.trim().orEmpty()
+        val generated = generateCached(prompt)
         if (generated.isBlank()) return extractive
         if (looksUngrounded(generated, snippet)) return extractive
         if (looksLikeRefusal(generated)) {
@@ -88,6 +97,13 @@ class GroundedDocumentAnswerService(
         }
     }
 
+    private suspend fun generateCached(prompt: String): String {
+        generatedAnswers[prompt]?.let { return it }
+        val generated = localLlmEngine.generate(prompt, MAX_ANSWER_TOKENS)?.trim().orEmpty()
+        if (generated.isNotBlank()) generatedAnswers[prompt] = generated
+        return generated
+    }
+
     private fun shouldSkipLlmRewrite(query: String, snippet: String): Boolean {
         if (!DocumentContentNormalizer.isGroundedAnswerable(snippet)) return false
         val lower = query.lowercase()
@@ -104,21 +120,23 @@ class GroundedDocumentAnswerService(
         sourceFileName: String?,
     ): String {
         val source = sourceFileName?.takeIf { it.isNotBlank() } ?: "document"
-        return """
-            You are NOVA, an on-device assistant. Answer ONLY using the document context below.
-            If the context does not contain the answer, reply exactly: NOT_IN_DOCUMENT
-            Do not invent times, courses, rooms, or menus. Prefer short factual bullets.
-
-            Source file: $source
-            User question: $query
-
-            Document context:
-            ---
-            $snippet
-            ---
-
-            Answer:
-            """.trimIndent()
+        // Joined line by line: trimIndent() after interpolating a multi-line snippet strips
+        // nothing, which sent the source indentation to the model as extra tokens.
+        return listOf(
+            "You are NOVA, an on-device assistant. Answer ONLY using the document context below.",
+            "If the context does not contain the answer, reply exactly: NOT_IN_DOCUMENT",
+            "Do not invent times, courses, rooms, or menus. Prefer short factual bullets.",
+            "",
+            "Source file: $source",
+            "User question: $query",
+            "",
+            "Document context:",
+            "---",
+            snippet,
+            "---",
+            "",
+            "Answer:",
+        ).joinToString("\n")
     }
 
     private fun looksLikeRefusal(text: String): Boolean {
@@ -146,7 +164,11 @@ class GroundedDocumentAnswerService(
     companion object {
         const val ANSWER_MODE_QA = "qa"
         const val ANSWER_MODE_EXTRACT = "extract"
-        private const val MAX_CONTEXT_CHARS = 6_000
+        /** Prompt and answer share the engine's 1024-token window. */
+        private const val MAX_CONTEXT_CHARS = 2_400
+        /** The feed shows 400 characters of an answer, so decoding further is wasted time. */
+        private const val MAX_ANSWER_TOKENS = 192
+        private const val GENERATED_CACHE_MAX = 16
         private const val MAX_ANSWER_CHARS = 1_200
         private const val MIN_TOKEN_OVERLAP = 0.18
     }

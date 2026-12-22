@@ -1,19 +1,15 @@
 package com.nova.runtime.understanding
 
-import com.nova.runtime.inference.AdaptiveInferenceEngine
 import com.nova.runtime.kernel.trace.TraceContext
 import com.nova.runtime.kernel.trace.TraceContextHolder
 import com.nova.runtime.models.Nir
 import com.nova.runtime.models.Observation
 import com.nova.runtime.models.RuntimeModule
-import com.nova.runtime.models.contracts.InferenceRequest
-import com.nova.runtime.models.contracts.InferenceResult
 import com.nova.runtime.understanding.constraint.ConstraintExtractor
 import com.nova.runtime.understanding.entity.EntityExtractor
 import com.nova.runtime.understanding.events.UnderstandingEventPublisher
 import com.nova.runtime.understanding.intent.IntentClassifier
 import com.nova.runtime.understanding.nir.NirGenerator
-import com.nova.runtime.understanding.normalization.NormalizedObservation
 import com.nova.runtime.understanding.normalization.ObservationNormalizer
 import com.nova.runtime.understanding.routing.InferenceRoutingHook
 import com.nova.runtime.understanding.validation.NirValidator
@@ -31,7 +27,6 @@ class SemanticUnderstandingPipelineImpl(
     private val nirGenerator: NirGenerator,
     private val nirValidator: NirValidator,
     private val eventPublisher: UnderstandingEventPublisher,
-    private val inferenceEngine: AdaptiveInferenceEngine,
     private val traceContextHolder: TraceContextHolder,
     private val logger: NovaLogger,
 ) : SemanticUnderstandingPipeline {
@@ -77,10 +72,6 @@ class SemanticUnderstandingPipelineImpl(
             observation.traceId,
         )
 
-        if (!routeDecision.useDeterministicPath) {
-            invokeInferencePlaceholder(normalized, routeDecision.tier, observation.traceId)
-        }
-
         val entities = entityExtractor.extract(normalized)
         eventPublisher.publishEntityResolved(entities, observation)
 
@@ -115,32 +106,5 @@ class SemanticUnderstandingPipelineImpl(
             observation.traceId,
         )
         return nir
-    }
-
-    private suspend fun invokeInferencePlaceholder(
-        normalized: NormalizedObservation,
-        tier: Int,
-        traceId: java.util.UUID,
-    ) {
-        when (
-            val result = inferenceEngine.infer(
-                InferenceRequest(
-                    prompt = normalized.normalizedPayload,
-                    tierHint = tier,
-                    traceId = traceId.toString(),
-                ),
-            )
-        ) {
-            is InferenceResult.Success -> logger.debug(
-                RuntimeModule.UNDERSTANDING.name,
-                "AIE placeholder returned tier ${result.tierUsed}",
-                traceId,
-            )
-            is InferenceResult.Failure -> logger.debug(
-                RuntimeModule.UNDERSTANDING.name,
-                "AIE placeholder unavailable: ${result.error.code}",
-                traceId,
-            )
-        }
     }
 }

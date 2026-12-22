@@ -53,4 +53,16 @@ class ContentExtractStatusTest {
         )
         assertNull(ContentExtractStatus.debugLabel(null, 0))
     }
+
+    @Test
+    fun emptyRetryCoolsDown_butFailedNeverDoes() {
+        val now = 100_000_000L
+        val recent = now - 1_000L
+        val old = now - ContentExtractStatus.EMPTY_RETRY_COOLDOWN_MS
+
+        assertTrue(ContentExtractStatus.isEmptyRetryCoolingDown(ContentExtractStatus.EMPTY, recent, now))
+        assertFalse(ContentExtractStatus.isEmptyRetryCoolingDown(ContentExtractStatus.EMPTY, old, now))
+        assertFalse(ContentExtractStatus.isEmptyRetryCoolingDown(ContentExtractStatus.EMPTY, null, now))
+        assertFalse(ContentExtractStatus.isEmptyRetryCoolingDown(ContentExtractStatus.FAILED, recent, now))
+    }
 }

@@ -53,7 +53,10 @@ class SearchIndexPipeline(
         // Backfill: docs embedded before content extraction have embeddingId set but
         // contentText null — re-queue extractable ones within the same battery-sane batch.
         val needsContent = if (remaining > 0) {
-            documentDao.listMissingContentText(remaining).filter { it.id !in seen }.also { batch ->
+            documentDao.listMissingContentText(remaining).filter {
+                it.id !in seen &&
+                    !ContentExtractStatus.isEmptyRetryCoolingDown(it.contentExtractStatus, it.contentExtractedAt)
+            }.also { batch ->
                 seen += batch.map { it.id }
                 remaining = (remaining - batch.size).coerceAtLeast(0)
             }
