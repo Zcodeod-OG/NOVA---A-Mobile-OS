@@ -2,7 +2,6 @@ package com.nova.runtime.understanding
 
 import com.nova.runtime.events.InMemoryEventBus
 import com.nova.runtime.events.understanding.UnderstandingEvents
-import com.nova.runtime.inference.AdaptiveInferenceEngineStub
 import com.nova.runtime.kernel.trace.DefaultTraceIdGenerator
 import com.nova.runtime.kernel.trace.TraceContextHolder
 import com.nova.runtime.models.Modality
@@ -41,7 +40,6 @@ class SemanticUnderstandingPipelineImplTest {
             nirGenerator = DefaultNirGenerator(),
             nirValidator = DefaultNirValidator(),
             eventPublisher = UnderstandingEventPublisher(eventBus),
-            inferenceEngine = AdaptiveInferenceEngineStub(),
             traceContextHolder = traceContextHolder,
             logger = logger,
         )

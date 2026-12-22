@@ -3,6 +3,7 @@ package com.nova.runtime.ai.native.search
 import com.nova.runtime.ai.model.LocalLlmEngine
 import java.time.LocalDate
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -127,6 +128,37 @@ class GroundedDocumentAnswerServiceTest {
         )
         assertFalse(answer.contains("Quantum Astrology"))
         assertTrue(answer.contains("MLL1001") || answer.contains("tt.html"))
+    }
+
+    @Test
+    fun llmCall_isBoundedUnindentedAndReusedForSameQuestion() = runTest {
+        val prompts = mutableListOf<String>()
+        val limits = mutableListOf<Int>()
+        val llm = object : LocalLlmEngine {
+            override fun isAvailable(): Boolean = true
+            override suspend fun generate(prompt: String, maxTokens: Int): String {
+                prompts += prompt
+                limits += maxTokens
+                return "The warranty covers battery defects for two years."
+            }
+        }
+        val service = GroundedDocumentAnswerService(llm)
+        suspend fun ask(snippet: String) = service.answer(
+            query = "how long does the warranty cover the battery",
+            contentSnippet = snippet,
+            sourceFileName = "warranty.pdf",
+            sourceModifiedAt = 1L,
+        )
+        val snippet = "Warranty terms\nThe warranty covers battery defects for two years."
+
+        val first = ask(snippet)
+        assertEquals(first, ask(snippet))
+        assertEquals(1, prompts.size)
+        assertTrue(limits.single() < LocalLlmEngine.DEFAULT_MAX_TOKENS)
+        assertTrue(prompts.single().lines().none { it.startsWith(" ") })
+
+        ask("$snippet Updated terms apply.")
+        assertEquals(2, prompts.size)
     }
 
     @Test

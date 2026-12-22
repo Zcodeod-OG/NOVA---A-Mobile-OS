@@ -3,15 +3,19 @@ package com.nova.runtime.ai.native.llm
 import android.content.Context
 import android.util.Log
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
 import com.nova.runtime.ai.model.LocalLlmEngine
 import com.nova.runtime.ai.model.ModelAssetPaths
 import com.nova.runtime.ai.model.ModelLoader
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * MediaPipe LLM Inference backed by a local Gemma `.task` model.
@@ -39,15 +43,50 @@ class MediaPipeLocalLlmEngine(
                 return@withContext null
             }
             mutex.withLock {
-                runCatching {
-                    val llm = ensureInference() ?: return@runCatching null
-                    llm.generateResponse(prompt).trim().takeIf { it.isNotBlank() }
-                }.onFailure { e ->
+                try {
+                    val llm = ensureInference() ?: return@withLock null
+                    generateBounded(llm, prompt, maxTokens).trim().takeIf { it.isNotBlank() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
                     Log.w(TAG, "MediaPipe generate failed: ${e.message}")
                     closeInference()
-                }.getOrNull()
+                    null
+                }
             }
         }
+
+    /**
+     * MediaPipe has no output limit (its maxTokens covers prompt and answer together), so
+     * decoding is stopped from here once the answer is long enough or the caller gives up.
+     */
+    private suspend fun generateBounded(llm: LlmInference, prompt: String, maxTokens: Int): String {
+        val session = LlmInferenceSession.createFromOptions(
+            llm,
+            LlmInferenceSession.LlmInferenceSessionOptions.builder().build(),
+        )
+        val output = BoundedOutput(maxTokens)
+        var started = false
+        try {
+            session.addQueryChunk(prompt)
+            session.generateResponseAsync { partial, done -> output.append(partial.orEmpty(), done) }
+            started = true
+            return output.awaitText()
+        } finally {
+            withContext(NonCancellable) {
+                if (started && !output.isDone) {
+                    session.cancelGenerateResponseAsync()
+                }
+                // A session must not be closed while native decoding still runs.
+                val idle = !started || withTimeoutOrNull(CANCEL_DRAIN_MS) { output.awaitDone() } != null
+                if (idle) {
+                    session.close()
+                } else {
+                    Log.w(TAG, "MediaPipe did not confirm cancellation; leaving session open")
+                }
+            }
+        }
+    }
 
     suspend fun preWarm() {
         withContext(Dispatchers.Default) {
@@ -64,7 +103,7 @@ class MediaPipeLocalLlmEngine(
         return runCatching {
             val options = LlmInference.LlmInferenceOptions.builder()
                 .setModelPath(path)
-                .setMaxTokens(1024)
+                .setMaxTokens(CONTEXT_TOKENS)
                 .build()
             val created = LlmInference.createFromOptions(context.applicationContext, options)
             inferenceRef.set(created)
@@ -90,5 +129,7 @@ class MediaPipeLocalLlmEngine(
 
     companion object {
         private const val TAG = "NOVA/MediaPipeLLM"
+        private const val CONTEXT_TOKENS = 1024
+        private const val CANCEL_DRAIN_MS = 5_000L
     }
 }

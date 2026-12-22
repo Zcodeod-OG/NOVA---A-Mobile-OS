@@ -10,6 +10,7 @@ import com.nova.runtime.ai.native.ingestion.MediaStoreIngestionService
 import com.nova.runtime.ai.native.storage.CosineVectorIndex
 import com.nova.runtime.models.RuntimeModule
 import com.nova.runtime.storage.dao.DocumentDao
+import com.nova.runtime.storage.entities.DocumentEntity
 import com.nova.runtime.storage.repository.DocumentRepository
 import com.nova.runtime.storage.repository.PhotoRepository
 import com.nova.runtime.storage.search.ContentExtractStatus
@@ -25,6 +26,10 @@ import com.nova.runtime.utils.logging.NovaLogger
 import java.util.Collections
 import java.util.UUID
 import kotlin.system.measureTimeMillis
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * Semantic KNN search over indexed photo and document embeddings (DPS §7).
@@ -45,7 +50,12 @@ class SemanticSearchService(
     private val fullDeviceIndexer: FullDeviceIndexer? = null,
     private val indexingCheckpointStore: IndexingCheckpointStore? = null,
     private val logger: NovaLogger,
+    /** Runs index catch-up outside the query. When null, catch-up runs inline. */
+    private val catchUpScope: CoroutineScope? = null,
 ) {
+    private val catchUpLock = Any()
+    private var catchUpJob: Job? = null
+
     private val queryEmbeddingCache = Collections.synchronizedMap(
         object : LinkedHashMap<String, FloatArray>(QUERY_EMBEDDING_CACHE_MAX + 1, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean =
@@ -68,61 +78,32 @@ class SemanticSearchService(
             DocumentDateIntelligence.wantsRecencyPreference(normalizedQuery)
         var page: SearchPage<SemanticSearchHit> = emptyPage(request)
 
+        var pendingCatchUp: Job? = null
         val latencyMs = measureTimeMillis {
             if (shouldRunIndexCatchUp(request)) {
-                fullDeviceIndexer?.runPrioritySync() ?: mediaStoreIngestionService.ensureSynced()
-                searchIndexPipeline.ensureIndexed(
-                    SearchIndexPipeline.IndexRequest(
-                        indexPhotos = OBJECT_TYPE_PHOTO in objectTypes,
-                        indexDocuments = OBJECT_TYPE_DOCUMENT in objectTypes,
-                        documentLimit = PRIORITY_INDEX_DOCUMENT_LIMIT,
-                    ),
-                )
-                indexingCheckpointStore?.markPrioritySyncAt()
+                // A merely stale index can answer now and refresh behind the query. Wait only when
+                // the answer depends on the newest files, or there is nothing indexed to search.
+                val mustWait = request.indexOnQuery || wantsRecency || vectorIndex.size() == 0
+                pendingCatchUp = catchUpIndex(wait = mustWait)
             }
 
-            val fetchK = (request.offset + request.limit).coerceAtMost(SearchRequest.MAX_LIMIT)
-            val rawHits = searchIndexedObjects(embeddableQuery, traceId, objectTypes, fetchK)
-            forceExtractTopDocumentHits(rawHits)
-            val rankedHits = applyHybridDocumentRanking(
-                hits = if (wantsRecency) {
-                    preferDocumentsForRecency(rawHits, dateTarget)
-                } else {
-                    rawHits
-                },
-                query = normalizedQuery,
+            suspend fun runSearch() = searchIndex(
+                request = request,
+                traceId = traceId,
+                objectTypes = objectTypes,
+                normalizedQuery = normalizedQuery,
                 embeddableQuery = embeddableQuery,
-                preferRecency = wantsRecency,
+                dateTarget = dateTarget,
+                mealType = mealType,
+                wantsRecency = wantsRecency,
             )
-            val candidateWindow = (request.limit + DOCUMENT_ANSWER_CANDIDATE_EXTRA)
-                .coerceAtMost(SearchRequest.MAX_LIMIT)
-            val resolved = rankedHits
-                .drop(request.offset)
-                .take(candidateWindow)
-                .mapNotNull { hit ->
-                    if (hit.objectType == OBJECT_TYPE_DOCUMENT) {
-                        documentRepository.getById(hit.objectId)?.let { doc ->
-                            if (ContentExtractStatus.needsForceExtraction(
-                                    doc.contentExtractStatus,
-                                    doc.contentText,
-                                )
-                            ) {
-                                searchIndexPipeline.indexDocument(doc, forceExtract = true)
-                            }
-                        }
-                    }
-                    resolveHit(hit.objectId, hit.objectType, hit.score, dateTarget, mealType, normalizedQuery)
-                }
-            val hits = preferGroundedDocumentAnswers(resolved, normalizedQuery)
-                .take(request.limit)
 
-            page = SearchPage(
-                items = hits,
-                totalCount = rawHits.size,
-                query = normalizedQuery,
-                limit = request.limit,
-                offset = request.offset,
-            )
+            page = runSearch()
+            val catchUp = pendingCatchUp
+            if (page.items.isEmpty() && catchUp != null) {
+                catchUp.join()
+                page = runSearch()
+            }
         }
 
         logger.info(
@@ -141,6 +122,86 @@ class SemanticSearchService(
         )
 
         return page
+    }
+
+    private suspend fun searchIndex(
+        request: SearchRequest,
+        traceId: UUID,
+        objectTypes: Set<String>,
+        normalizedQuery: String,
+        embeddableQuery: String,
+        dateTarget: DocumentDateIntelligence.DateTarget?,
+        mealType: String?,
+        wantsRecency: Boolean,
+    ): SearchPage<SemanticSearchHit> {
+        val documents = QueryDocuments()
+        val fetchK = (request.offset + request.limit).coerceAtMost(SearchRequest.MAX_LIMIT)
+        val rawHits = searchIndexedObjects(embeddableQuery, traceId, objectTypes, fetchK)
+        rawHits.filter { it.objectType == OBJECT_TYPE_DOCUMENT }
+            .take(FORCE_EXTRACT_TOP_K)
+            .forEach { documents.ensureExtracted(it.objectId) }
+        val rankedHits = applyHybridDocumentRanking(
+            hits = if (wantsRecency) {
+                preferDocumentsForRecency(rawHits, dateTarget, documents)
+            } else {
+                rawHits
+            },
+            query = normalizedQuery,
+            embeddableQuery = embeddableQuery,
+            preferRecency = wantsRecency,
+            documents = documents,
+        )
+        // Only timetable answers can promote a hit from beyond the page, so other queries
+        // stop (and stop running OCR) as soon as the page is full.
+        val canPromote = DocumentContentAnswerExtractor.isTimetableQuery(normalizedQuery)
+        val candidateWindow = (request.limit + DOCUMENT_ANSWER_CANDIDATE_EXTRA)
+            .coerceAtMost(SearchRequest.MAX_LIMIT)
+        val resolved = mutableListOf<SemanticSearchHit>()
+        for (hit in rankedHits.drop(request.offset).take(candidateWindow)) {
+            if (!canPromote && resolved.size >= request.limit) break
+            if (hit.objectType == OBJECT_TYPE_DOCUMENT) documents.ensureExtracted(hit.objectId)
+            resolveHit(hit, documents, dateTarget, mealType, normalizedQuery)?.let { resolved += it }
+        }
+
+        return SearchPage(
+            items = preferGroundedDocumentAnswers(resolved, normalizedQuery).take(request.limit),
+            totalCount = rawHits.size,
+            query = normalizedQuery,
+            limit = request.limit,
+            offset = request.offset,
+        )
+    }
+
+    /** Starts catch-up, or joins the one already running. Returns the job when not waited for. */
+    private suspend fun catchUpIndex(wait: Boolean): Job? {
+        val scope = catchUpScope
+        if (scope == null) {
+            runIndexCatchUp()
+            return null
+        }
+        val job = synchronized(catchUpLock) {
+            catchUpJob?.takeIf { it.isActive } ?: scope.launch {
+                try {
+                    runIndexCatchUp()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    logger.warn(
+                        module = RuntimeModule.STORAGE.name,
+                        message = "Index catch-up failed: ${error.message}",
+                    )
+                }
+            }.also { catchUpJob = it }
+        }
+        if (!wait) return job
+        job.join()
+        return null
+    }
+
+    /** Both sync paths embed pending photos and documents themselves. */
+    private suspend fun runIndexCatchUp() {
+        fullDeviceIndexer?.runPrioritySync() ?: mediaStoreIngestionService.ensureSynced()
+        indexingCheckpointStore?.markPrioritySyncAt()
     }
 
     internal fun shouldRunIndexCatchUp(request: SearchRequest): Boolean {
@@ -263,16 +324,33 @@ class SemanticSearchService(
         return hits.sortedByDescending { it.score }.take(k)
     }
 
-    /** Force re-extract on the top semantic/FTS document hits before hybrid re-ranking. */
-    private suspend fun forceExtractTopDocumentHits(hits: List<RankedObjectHit>) {
-        hits.filter { it.objectType == OBJECT_TYPE_DOCUMENT }
-            .take(FORCE_EXTRACT_TOP_K)
-            .forEach { hit ->
-                val doc = documentRepository.getById(hit.objectId) ?: return@forEach
-                if (ContentExtractStatus.needsForceExtraction(doc.contentExtractStatus, doc.contentText)) {
-                    searchIndexPipeline.indexDocument(doc, forceExtract = true)
-                }
+    /**
+     * Documents touched by one query. Each row (with its full body text) is read once and
+     * each unreadable file is re-extracted at most once, however many stages look at it.
+     */
+    private inner class QueryDocuments {
+        private val rows = HashMap<UUID, DocumentEntity?>()
+        private val extractionChecked = HashSet<UUID>()
+
+        suspend fun get(id: UUID): DocumentEntity? {
+            if (id !in rows) rows[id] = documentRepository.getById(id)
+            return rows[id]
+        }
+
+        suspend fun ensureExtracted(id: UUID) {
+            if (!extractionChecked.add(id)) return
+            val document = get(id) ?: return
+            if (!ContentExtractStatus.needsForceExtraction(document.contentExtractStatus, document.contentText) ||
+                ContentExtractStatus.isEmptyRetryCoolingDown(
+                    document.contentExtractStatus,
+                    document.contentExtractedAt,
+                )
+            ) {
+                return
             }
+            searchIndexPipeline.indexDocument(document, forceExtract = true)
+            rows.remove(id)
+        }
     }
 
     private suspend fun embedTextQuery(query: String, traceId: UUID): FloatArray? {
@@ -318,6 +396,7 @@ class SemanticSearchService(
         query: String,
         embeddableQuery: String,
         preferRecency: Boolean,
+        documents: QueryDocuments,
     ): List<RankedObjectHit> {
         if (hits.isEmpty()) return hits
         val lowerQuery = "$query $embeddableQuery".lowercase()
@@ -332,12 +411,13 @@ class SemanticSearchService(
         return hits
             .map { hit ->
                 if (hit.objectType != OBJECT_TYPE_DOCUMENT) return@map hit
-                val document = documentRepository.getById(hit.objectId) ?: return@map hit
+                val document = documents.get(hit.objectId) ?: return@map hit
                 val name = document.name.lowercase()
                 val nameTokens = normalizeFilenameTokens(document.name)
                 val summary = document.summary.orEmpty().lowercase()
                 val content = document.contentText.orEmpty().lowercase()
                 var boost = 0f
+                var structureScore = 0f
 
                 for (token in tokens) {
                     if (token in nameTokens || name.contains(token)) {
@@ -373,6 +453,7 @@ class SemanticSearchService(
                     val structure = DocumentContentNormalizer.timetableStructureScore(
                         document.contentText,
                     )
+                    structureScore = structure
                     boost += (structure * TIMETABLE_STRUCTURE_BOOST_SCALE)
                         .coerceAtMost(TIMETABLE_STRUCTURE_BOOST_CAP)
                     // Soft-demote toy stubs: short plain schedules that win only on recency.
@@ -393,11 +474,7 @@ class SemanticSearchService(
                     score = hit.score + boost,
                     modifiedAt = document.modifiedAt,
                     hasContent = content.isNotBlank(),
-                    structureScore = if (wantsTimetable) {
-                        DocumentContentNormalizer.timetableStructureScore(document.contentText)
-                    } else {
-                        0f
-                    },
+                    structureScore = structureScore,
                 )
             }
             .sortedWith(
@@ -415,6 +492,7 @@ class SemanticSearchService(
     private suspend fun preferDocumentsForRecency(
         hits: List<RankedObjectHit>,
         dateTarget: DocumentDateIntelligence.DateTarget?,
+        documents: QueryDocuments,
     ): List<RankedObjectHit> {
         if (hits.isEmpty()) return hits
         val now = System.currentTimeMillis()
@@ -429,7 +507,7 @@ class SemanticSearchService(
         return hits
             .map { hit ->
                 if (hit.objectType != OBJECT_TYPE_DOCUMENT) return@map hit
-                val document = documentRepository.getById(hit.objectId) ?: return@map hit
+                val document = documents.get(hit.objectId) ?: return@map hit
                 val boost = when {
                     dateTarget?.monthScoped == true && monthStartMillis != null -> {
                         var monthBoost = 0f
@@ -470,14 +548,16 @@ class SemanticSearchService(
     }
 
     private suspend fun resolveHit(
-        objectId: UUID,
-        objectType: String,
-        score: Float,
-        dateTarget: DocumentDateIntelligence.DateTarget? = null,
-        mealType: String? = null,
-        query: String? = null,
-    ): SemanticSearchHit? =
-        when (objectType) {
+        hit: RankedObjectHit,
+        documents: QueryDocuments,
+        dateTarget: DocumentDateIntelligence.DateTarget?,
+        mealType: String?,
+        query: String,
+    ): SemanticSearchHit? {
+        val objectId = hit.objectId
+        val objectType = hit.objectType
+        val score = hit.score
+        return when (objectType) {
             OBJECT_TYPE_PHOTO -> {
                 val photo = photoRepository.getById(objectId) ?: return null
                 SemanticSearchHit(
@@ -489,7 +569,7 @@ class SemanticSearchService(
                 )
             }
             OBJECT_TYPE_DOCUMENT -> {
-                val document = documentRepository.getById(objectId) ?: return null
+                val document = documents.get(objectId) ?: return null
                 SemanticSearchHit(
                     objectId = objectId,
                     objectType = objectType,
@@ -513,6 +593,7 @@ class SemanticSearchService(
             }
             else -> null
         }
+    }
 
     /**
      * Among near-top document hits, surface one with a grounded extractive snippet first.
@@ -585,8 +666,6 @@ class SemanticSearchService(
         private const val MEAL_STRUCTURE_BOOST = 0.3f
         private const val FTS_BASE_SCORE = 0.85f
         private const val FTS_CONTENT_HIT_WEIGHT = 0.35f
-        /** On-query indexing batch — larger than background default so Downloads/PDFs appear quickly. */
-        private const val PRIORITY_INDEX_DOCUMENT_LIMIT = 75
         private const val FORCE_EXTRACT_TOP_K = 2
         /** Re-run priority ingest when the in-memory index is empty or older than this. */
         private const val CATCH_UP_STALE_MS = 15L * 60 * 1000

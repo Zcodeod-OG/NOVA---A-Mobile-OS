@@ -18,6 +18,16 @@ object VectorMath {
         return if (denominator == 0.0) 0f else (dot / denominator).toFloat()
     }
 
+    /** Equals [cosineSimilarity] when both vectors are already L2-normalized. */
+    fun dotProduct(a: FloatArray, b: FloatArray): Float {
+        require(a.size == b.size) { "Vector dimensions must match: ${a.size} vs ${b.size}" }
+        var dot = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+        }
+        return dot
+    }
+
     fun l2Normalize(vector: FloatArray): FloatArray {
         var sumSquares = 0.0
         for (value in vector) {
